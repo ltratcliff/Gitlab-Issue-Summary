@@ -3,7 +3,7 @@ const clap = @import("clap");
 
 const Io = std.Io;
 
-const OutputFormat = enum { json, csv };
+const OutputFormat = enum { json, csv, summary };
 
 const Issue = struct {
     id: i64,
@@ -15,6 +15,8 @@ const Issue = struct {
     updated_at: []const u8,
     web_url: []const u8,
     description: ?[]const u8 = null,
+    labels: []const []const u8 = &.{},
+    author: User = .{ .username = "" },
 };
 
 const User = struct {
@@ -105,25 +107,27 @@ fn fetchAllIssues(
     const scope = if (all) "all" else "assigned_to_me";
 
     var date_buf: [32]u8 = undefined;
-    var created_after: ?[]const u8 = null;
+    var updated_after: ?[]const u8 = null;
     if (days) |d| {
         const now_secs = Io.Timestamp.now(io, .real).toSeconds();
         const from = now_secs - @as(i64, @intCast(d)) * 86400;
-        created_after = try formatIso8601(from, &date_buf);
+        updated_after = try formatIso8601(from, &date_buf);
     }
 
     var page: usize = 1;
     const per_page: usize = 100;
 
     while (true) {
-        const url = if (created_after) |ca|
-            try std.fmt.allocPrint(gpa,
-                "{s}/api/v4/issues?scope={s}&assignee_username={s}&per_page={d}&page={d}&created_after={s}",
-                .{ base_url, scope, username, per_page, page, ca })
+        const assignee_param: []const u8 = if (all)
+            ""
         else
-            try std.fmt.allocPrint(gpa,
-                "{s}/api/v4/issues?scope={s}&assignee_username={s}&per_page={d}&page={d}",
-                .{ base_url, scope, username, per_page, page });
+            try std.fmt.allocPrint(gpa, "&assignee_username={s}", .{username});
+        defer if (!all) gpa.free(assignee_param);
+
+        const url = if (updated_after) |ua|
+            try std.fmt.allocPrint(gpa, "{s}/api/v4/issues?scope={s}{s}&per_page={d}&page={d}&updated_after={s}", .{ base_url, scope, assignee_param, per_page, page, ua })
+        else
+            try std.fmt.allocPrint(gpa, "{s}/api/v4/issues?scope={s}{s}&per_page={d}&page={d}", .{ base_url, scope, assignee_param, per_page, page });
         defer gpa.free(url);
 
         const body = try fetchUrl(gpa, client, url, token);
@@ -136,6 +140,9 @@ fn fetchAllIssues(
 
         const count = parsed.value.len;
         for (parsed.value) |issue| {
+            const labels = try gpa.alloc([]const u8, issue.labels.len);
+            for (issue.labels, 0..) |l, i| labels[i] = try gpa.dupe(u8, l);
+
             try issues.append(gpa, .{
                 .id = issue.id,
                 .iid = issue.iid,
@@ -146,6 +153,8 @@ fn fetchAllIssues(
                 .updated_at = try gpa.dupe(u8, issue.updated_at),
                 .web_url = try gpa.dupe(u8, issue.web_url),
                 .description = if (issue.description) |d| try gpa.dupe(u8, d) else null,
+                .labels = labels,
+                .author = .{ .username = try gpa.dupe(u8, issue.author.username) },
             });
         }
 
@@ -163,11 +172,69 @@ fn freeIssue(gpa: std.mem.Allocator, issue: Issue) void {
     gpa.free(issue.updated_at);
     gpa.free(issue.web_url);
     if (issue.description) |d| gpa.free(d);
+    for (issue.labels) |l| gpa.free(l);
+    gpa.free(issue.labels);
+    gpa.free(issue.author.username);
+}
+
+fn hasLabel(issue: Issue, label: []const u8) bool {
+    for (issue.labels) |l| {
+        if (std.mem.eql(u8, l, label)) return true;
+    }
+    return false;
 }
 
 fn outputJson(w: *Io.Writer, issues: []const Issue) !void {
     try std.json.Stringify.value(issues, .{ .whitespace = .indent_2 }, w);
     try w.writeByte('\n');
+}
+
+fn outputSummary(w: *Io.Writer, issues: []const Issue, show_user: bool) !void {
+    const Group = struct {
+        name: []const u8,
+        label: []const u8,
+        include_closed: bool,
+    };
+    const groups = [_]Group{
+        .{ .name = "New", .label = "Status::New", .include_closed = false },
+        .{ .name = "In Progress", .label = "Status::In Progress", .include_closed = false },
+        .{ .name = "Impediments", .label = "Status::Impediments", .include_closed = false },
+        .{ .name = "Resolved", .label = "Status::Resolved", .include_closed = true },
+    };
+
+    for (groups) |g| {
+        var count: usize = 0;
+        for (issues) |issue| {
+            const closed = std.mem.eql(u8, issue.state, "closed");
+            const matches = if (g.include_closed)
+                closed or hasLabel(issue, g.label)
+            else
+                !closed and hasLabel(issue, g.label);
+            if (matches) count += 1;
+        }
+
+        try w.print("{s}({d})\n", .{ g.name, count });
+        for (0..g.name.len) |_| try w.writeByte('-');
+        try w.writeByte('\n');
+
+        for (issues) |issue| {
+            const closed = std.mem.eql(u8, issue.state, "closed");
+            const matches = if (g.include_closed)
+                closed or hasLabel(issue, g.label)
+            else
+                !closed and hasLabel(issue, g.label);
+            if (!matches) continue;
+
+            const date = if (issue.updated_at.len >= 10) issue.updated_at[0..10] else issue.updated_at;
+            if (show_user) {
+                try w.print("  {s}  {s}  (@{s})\n", .{ date, issue.title, issue.author.username });
+            } else {
+                try w.print("  {s}  {s}\n", .{ date, issue.title });
+            }
+        }
+        if (count == 0) try w.writeAll("  (none)\n");
+        try w.writeByte('\n');
+    }
 }
 
 fn outputCsv(w: *Io.Writer, issues: []const Issue) !void {
@@ -197,7 +264,7 @@ pub fn main(init: std.process.Init) !void {
         \\-u, --username <str>    Username to filter issues (default: current user).
         \\-a, --all               Fetch all issues, not just assigned to username.
         \\-p, --print             Print output to stdout (default behavior).
-        \\-o, --output <str>      Output format: json (default) or csv.
+        \\-o, --output <str>      Output format: json (default), csv, or summary.
         \\    --token <str>       GitLab API token (or GITLAB_TOKEN env var).
         \\    --url <str>         GitLab base URL (or GITLAB_URL env var).
         \\
@@ -248,8 +315,10 @@ pub fn main(init: std.process.Init) !void {
         .csv
     else if (std.mem.eql(u8, fmt_str, "json"))
         .json
+    else if (std.mem.eql(u8, fmt_str, "summary"))
+        .summary
     else {
-        std.debug.print("error: unknown output format '{s}' (use json or csv)\n", .{fmt_str});
+        std.debug.print("error: unknown output format '{s}' (use json, csv, or summary)\n", .{fmt_str});
         return error.InvalidOutputFormat;
     };
 
@@ -257,13 +326,17 @@ pub fn main(init: std.process.Init) !void {
     defer client.deinit();
 
     // Resolve username
+    var username_allocated = false;
     const username: []const u8 = if (res.args.username) |u|
+        u
+    else if (init.environ_map.get("GITLAB_USERNAME")) |u|
         u
     else blk: {
         std.debug.print("Fetching current user...\n", .{});
-        break :blk try getCurrentUsername(gpa, &client, base_url, token);
+        const u = try getCurrentUsername(gpa, &client, base_url, token);
+        username_allocated = true;
+        break :blk u;
     };
-    const username_allocated = res.args.username == null;
     defer if (username_allocated) gpa.free(username);
 
     std.debug.print("Fetching issues for '{s}'...\n", .{username});
@@ -290,6 +363,7 @@ pub fn main(init: std.process.Init) !void {
     switch (output_format) {
         .json => try outputJson(&stdout.interface, issues),
         .csv => try outputCsv(&stdout.interface, issues),
+        .summary => try outputSummary(&stdout.interface, issues, res.args.all != 0),
     }
     try stdout.interface.flush();
 }
