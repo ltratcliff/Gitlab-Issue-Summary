@@ -14,6 +14,7 @@
       devShells.${system}.default = pkgs.mkShell {
         buildInputs = with pkgs; [
           zig
+          zls
           
           # Common Utils
           git
